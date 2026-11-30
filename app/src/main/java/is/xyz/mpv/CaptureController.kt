@@ -3,6 +3,7 @@ package `is`.xyz.mpv
 import android.app.Activity
 import android.content.ContentValues
 import android.content.Intent
+import android.graphics.Rect
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
@@ -10,7 +11,6 @@ import android.os.Handler
 import android.os.Looper
 import android.provider.MediaStore
 import android.view.Gravity
-import android.view.MotionEvent
 import android.view.View
 import android.widget.Button
 import android.widget.LinearLayout
@@ -77,33 +77,42 @@ internal class CaptureController(
             return
         }
         val density = activity.resources.displayMetrics.density
-        val content = LinearLayout(activity).apply {
-            orientation = LinearLayout.VERTICAL
-            val padding = (12 * density).toInt()
-            setPadding(padding, padding, padding, padding)
-            setBackgroundColor(android.graphics.Color.rgb(40, 40, 40))
-        }
-        val popup = PopupWindow(content,
-            (260 * activity.resources.displayMetrics.density).toInt(),
-            LinearLayout.LayoutParams.WRAP_CONTENT, true).apply {
-            setBackgroundDrawable(android.graphics.drawable.ColorDrawable(android.graphics.Color.TRANSPARENT))
-            elevation = 12 * activity.resources.displayMetrics.density
-            isOutsideTouchable = true
-            inputMethodMode = PopupWindow.INPUT_METHOD_NOT_NEEDED
-            setOnDismissListener {
-                menu = null
-                if (!closed) {
-                    onMenuVisibilityChanged()
-                }
+        val root = anchor.rootView
+        val visibleFrame = Rect()
+        root.getWindowVisibleDisplayFrame(visibleFrame)
+        val gap = (8 * density).toInt()
+        // Reserve room for both menus even on a narrow phone panel.
+        val menuWidth = minOf((260 * density).toInt(), (visibleFrame.width() - gap) / 2)
+        val anchorLocation = IntArray(2)
+        anchor.getLocationOnScreen(anchorLocation)
+        val mainOffset = (visibleFrame.left + 2 * menuWidth + gap - anchorLocation[0] - anchor.width)
+            .coerceAtLeast(0)
+        var recordPopup: PopupWindow? = null
+
+        fun menuContent(): LinearLayout {
+            return LinearLayout(activity).apply {
+                orientation = LinearLayout.VERTICAL
+                val padding = (12 * density).toInt()
+                setPadding(padding, padding, padding, padding)
+                setBackgroundColor(android.graphics.Color.rgb(40, 40, 40))
             }
         }
-        fun measureMenu() {
+        fun menuPopup(content: LinearLayout, width: Int): PopupWindow {
+            return PopupWindow(content, width, LinearLayout.LayoutParams.WRAP_CONTENT, true).apply {
+                setBackgroundDrawable(android.graphics.drawable.ColorDrawable(android.graphics.Color.TRANSPARENT))
+                elevation = 12 * density
+                isOutsideTouchable = true
+                inputMethodMode = PopupWindow.INPUT_METHOD_NOT_NEEDED
+            }
+        }
+        fun measureMenu(popup: PopupWindow, maxHeight: Int) {
             // PopupWindow positions WRAP_CONTENT using the negative layout constant,
             // not the content height. Measure before asking it to fit above/below the anchor.
-            content.measure(
+            popup.contentView.measure(
                 View.MeasureSpec.makeMeasureSpec(popup.width, View.MeasureSpec.EXACTLY),
-                View.MeasureSpec.makeMeasureSpec(popup.getMaxAvailableHeight(anchor), View.MeasureSpec.AT_MOST)
+                View.MeasureSpec.makeMeasureSpec(maxHeight, View.MeasureSpec.AT_MOST)
             )
+            popup.height = popup.contentView.measuredHeight
         }
         fun button(parent: LinearLayout, title: Int, action: () -> Unit): Button {
             val button = Button(activity, null, android.R.attr.borderlessButtonStyle).apply {
@@ -116,44 +125,73 @@ internal class CaptureController(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
             return button
         }
+        val content = menuContent()
+        val popup = menuPopup(content, menuWidth)
+        val layoutListener = View.OnLayoutChangeListener { _, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom ->
+            if (right - left != oldRight - oldLeft || bottom - top != oldBottom - oldTop) {
+                popup.dismiss()
+            }
+        }
+        popup.setOnDismissListener {
+            root.removeOnLayoutChangeListener(layoutListener)
+            recordPopup?.dismiss()
+            menu = null
+            if (!closed) {
+                onMenuVisibilityChanged()
+            }
+        }
         button(content, R.string.capture_screenshot) {
             popup.dismiss()
             showSettings(false)
         }
         val record = button(content, R.string.capture_record) {}
-        val submenu = LinearLayout(activity).apply {
-            orientation = LinearLayout.VERTICAL
-            visibility = View.GONE
-            setPadding((16 * resources.displayMetrics.density).toInt(), 0, 0, 0)
-        }
-        content.addView(submenu)
-        fun expandRecord() {
-            if (submenu.visibility == View.VISIBLE) {
-                return
+        record.setOnClickListener {
+            if (recordPopup?.isShowing == true) {
+                recordPopup?.dismiss()
+                return@setOnClickListener
             }
-            submenu.visibility = View.VISIBLE
-            measureMenu()
-            popup.update(anchor, popup.width, content.measuredHeight)
-        }
-        record.setOnClickListener { expandRecord() }
-        record.setOnHoverListener { _, event ->
-            if (event.actionMasked == MotionEvent.ACTION_HOVER_ENTER) {
-                expandRecord()
+
+            root.getWindowVisibleDisplayFrame(visibleFrame)
+            val parentLocation = IntArray(2)
+            val recordLocation = IntArray(2)
+            val rootLocation = IntArray(2)
+            content.getLocationOnScreen(parentLocation)
+            record.getLocationOnScreen(recordLocation)
+            root.getLocationOnScreen(rootLocation)
+
+            val submenu = menuContent()
+            val sidePopup = menuPopup(submenu, menuWidth).apply {
+                // Keep the main menu clickable while the submenu is open.
+                isOutsideTouchable = false
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    setTouchModal(false)
+                } else {
+                    isFocusable = false
+                }
+                setOnDismissListener { recordPopup = null }
             }
-            false
+            button(submenu, R.string.capture_begin) {
+                popup.dismiss()
+                markBegin()
+            }
+            button(submenu, R.string.capture_end) {
+                popup.dismiss()
+                showSettings(true)
+            }
+            measureMenu(sidePopup, visibleFrame.height())
+            val x = parentLocation[0] - gap - sidePopup.width
+            val y = (recordLocation[1] - submenu.paddingTop)
+                .coerceIn(visibleFrame.top, visibleFrame.bottom - sidePopup.height)
+            recordPopup = sidePopup
+            // Both popups belong to the player window. Convert screen coordinates to
+            // that window, rather than positioning relative to the main popup's window.
+            sidePopup.showAtLocation(root, Gravity.TOP or Gravity.LEFT,
+                x - rootLocation[0], y - rootLocation[1])
         }
-        button(submenu, R.string.capture_begin) {
-            popup.dismiss()
-            markBegin()
-        }
-        button(submenu, R.string.capture_end) {
-            popup.dismiss()
-            showSettings(true)
-        }
-        measureMenu()
-        popup.height = content.measuredHeight
+        measureMenu(popup, popup.getMaxAvailableHeight(anchor))
         menu = popup
-        popup.showAsDropDown(anchor, 0, 0, Gravity.END)
+        popup.showAsDropDown(anchor, mainOffset, 0, Gravity.RIGHT)
+        root.addOnLayoutChangeListener(layoutListener)
         onMenuVisibilityChanged()
     }
 
