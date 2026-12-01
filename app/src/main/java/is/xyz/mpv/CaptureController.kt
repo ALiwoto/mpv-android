@@ -1,8 +1,11 @@
+// mpv-android-changes::file
 package `is`.xyz.mpv
 
 import android.app.Activity
 import android.content.ContentValues
 import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Rect
 import android.net.Uri
 import android.os.Build
@@ -13,6 +16,7 @@ import android.provider.MediaStore
 import android.view.Gravity
 import android.view.View
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.LinearLayout
 import android.widget.PopupWindow
 import android.widget.Toast
@@ -35,10 +39,6 @@ internal class CaptureController(
     @Volatile private var closed = false
     private val handler = Handler(Looper.getMainLooper())
     private val executor = Executors.newSingleThreadExecutor()
-    private var exporter: ClipExporter? = null
-    private var upload: TelegramUpload? = null
-    private var progress: AlertDialog? = null
-    private var restorePlayback: StateRestoreCallback? = null
     private var busy = false
     private var pendingSave: File? = null
     private var menu: PopupWindow? = null
@@ -65,10 +65,8 @@ internal class CaptureController(
     fun close() {
         closed = true
         menu?.dismiss()
-        exporter?.cancel()
-        upload?.cancel()
-        progress?.dismiss()
-        executor.shutdownNow()
+        // Let already confirmed work finish even if the player is closed.
+        executor.shutdown()
     }
 
     fun showMenu(anchor: View) {
@@ -145,6 +143,21 @@ internal class CaptureController(
             showSettings(false)
         }
         val record = button(content, R.string.capture_record) {}
+        val protection = CheckBox(activity).apply {
+            setText(R.string.brightness_protection)
+            setTextColor(android.graphics.Color.WHITE)
+            isChecked = BrightnessGuard.isEnabled(activity)
+            setOnClickListener {
+                try {
+                    BrightnessGuard.setEnabled(activity, isChecked)
+                } catch (error: Exception) {
+                    isChecked = !isChecked
+                    Toast.makeText(activity, error.localizedMessage, Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+        content.addView(protection, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
         record.setOnClickListener {
             if (recordPopup?.isShowing == true) {
                 recordPopup?.dismiss()
@@ -228,7 +241,6 @@ internal class CaptureController(
             return
         }
         val restore = pauseForDialog()
-        var captureStarted = false
         player.loadTracks()
         val interval = if (recording) activity.getString(R.string.capture_interval,
             timestamp(start!!.time), timestamp(end!!)) else null
@@ -239,17 +251,11 @@ internal class CaptureController(
                     false
                 } else {
                     confirm(settings, recording, path, start?.time ?: 0.0, end ?: 0.0, audio)
-                    captureStarted = true
-                    restorePlayback = {
-                        if (generation == currentGeneration) {
-                            restore()
-                        }
-                    }
                     true
                 }
             },
             onDismiss = {
-                if (!closed && !captureStarted && generation == currentGeneration) {
+                if (!closed && generation == currentGeneration) {
                     restore()
                 }
             }).show()
@@ -277,7 +283,7 @@ internal class CaptureController(
         val extension = if (recording) {
             if (settings.sendAsGif || (settings.telegram && !settings.sendAsDocument)) "mp4" else "mkv"
         } else {
-            if (settings.telegram && !settings.sendAsDocument) "jpg" else "png"
+            "png"
         }
         val directory = File(activity.cacheDir, "captures")
         check(directory.isDirectory || directory.mkdirs()) { "Cannot create the capture directory." }
@@ -285,8 +291,10 @@ internal class CaptureController(
         try {
             if (!recording) {
                 // Capture the displayed frame on Confirm, before the dialog resumes playback.
-                val status = MPVLib.commandWithResult(arrayOf("screenshot-to-file", output.path,
-                    if (settings.subtitles) "subtitles" else "video"))
+                val status = BrightnessGuard.captureOriginal(activity) {
+                    MPVLib.commandWithResult(arrayOf("screenshot-to-file", output.path,
+                        if (settings.subtitles) "subtitles" else "video"))
+                }
                 check(status >= 0 && output.length() > 0) { "mpv could not capture the current frame (error $status)." }
             }
         } catch (error: Exception) {
@@ -295,53 +303,65 @@ internal class CaptureController(
         }
         val clipExporter = ClipExporter(activity.applicationContext)
         val telegramUpload = TelegramUpload()
-        exporter = clipExporter
-        upload = telegramUpload
-        showProgress(when {
-            recording -> R.string.capture_exporting
-            settings.telegram -> R.string.capture_uploading
-            else -> R.string.capture_saving
-        }) {
-            clipExporter.cancel()
-            telegramUpload.cancel()
-        }
+        busy = true
         executor.execute {
             var exported = !recording
+            var deliveryFile = output
             try {
                 if (clip != null) {
                     clipExporter.export(clip, settings, output)
                     exported = true
                 }
                 if (settings.telegram) {
-                    onUi { progress?.setMessage(activity.getString(R.string.capture_uploading)) }
-                    telegramUpload.send(output, settings, recording)
-                    output.delete()
-                    onUi {
-                        finishProgress()
-                        toast(R.string.capture_sent)
+                    if (!recording && !settings.sendAsDocument && output.length() > 9_900_000L) {
+                        // Convert the captured PNG so the fallback contains exactly the same frame.
+                        deliveryFile = encodeJpegPhoto(output)
                     }
+                    telegramUpload.send(deliveryFile, settings, recording)
+                    if (deliveryFile != output) {
+                        deliveryFile.delete()
+                    }
+                    output.delete()
+                    completed(R.string.capture_sent)
+                } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    writeLocal(output)
+                    completed(R.string.capture_saved)
                 } else {
                     onUi {
-                        dismissProgress()
-                        saveLocally(output)
+                        busy = false
+                        chooseDestination(output)
                     }
                 }
             } catch (error: Exception) {
+                if (deliveryFile != output) {
+                    deliveryFile.delete()
+                }
                 if (!exported) {
                     output.delete()
                 }
-                onUi {
-                    if (exported) {
-                        dismissProgress()
-                        offerSave(output, error.localizedMessage ?: "Capture delivery failed.")
-                    } else {
-                        finishProgress()
-                        AlertDialog.Builder(activity).setTitle(R.string.capture_failed)
-                            .setMessage(error.localizedMessage)
-                            .setPositiveButton(android.R.string.ok, null).show()
+                failed(if (exported) output else null, error)
+            }
+        }
+    }
+
+    private fun encodeJpegPhoto(png: File): File {
+        val bitmap = BitmapFactory.decodeFile(png.path)
+            ?: error("Could not read the captured PNG for JPEG conversion.")
+        try {
+            val jpeg = File.createTempFile("mpv-", ".jpg", png.parentFile)
+            try {
+                jpeg.outputStream().use { stream ->
+                    check(bitmap.compress(Bitmap.CompressFormat.JPEG, 100, stream)) {
+                        "Could not encode the screenshot as JPEG."
                     }
                 }
+                return jpeg
+            } catch (error: Exception) {
+                jpeg.delete()
+                throw error
             }
+        } finally {
+            bitmap.recycle()
         }
     }
 
@@ -376,57 +396,83 @@ internal class CaptureController(
     }
 
     private fun save(file: File, destination: Uri? = null) {
-        showProgress(R.string.capture_saving)
+        busy = true
         executor.execute {
-            var created: Uri? = null
             try {
-                val resolver = activity.contentResolver
-                val uri = if (destination != null) {
-                    destination
-                } else {
-                    check(Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q)
-                    val video = mimeType(file).startsWith("video/")
-                    val collection = if (video) {
-                        MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
-                    } else {
-                        MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
-                    }
-                    val directory = if (video) Environment.DIRECTORY_MOVIES else Environment.DIRECTORY_PICTURES
-                    val values = ContentValues().apply {
-                        put(MediaStore.MediaColumns.DISPLAY_NAME, file.name)
-                        put(MediaStore.MediaColumns.MIME_TYPE, mimeType(file))
-                        put(MediaStore.MediaColumns.RELATIVE_PATH, "$directory/mpv")
-                        put(MediaStore.MediaColumns.IS_PENDING, 1)
-                    }
-                    checkNotNull(resolver.insert(collection, values)) { "Cannot create a file in Local Storage." }
-                        .also { created = it }
-                }
-                resolver.openOutputStream(uri, "wt").use { output ->
-                    checkNotNull(output) { "Cannot open the selected destination." }
-                    file.inputStream().use { it.copyTo(output, 64 * 1024) }
-                }
-                if (created != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    resolver.update(uri, ContentValues().apply {
-                        put(MediaStore.MediaColumns.IS_PENDING, 0)
-                    }, null, null)
-                }
-                file.delete()
-                onUi {
-                    finishProgress()
-                    toast(R.string.capture_saved)
-                }
+                writeLocal(file, destination)
+                completed(R.string.capture_saved)
             } catch (error: Exception) {
-                created?.let { uri ->
-                    try {
-                        activity.contentResolver.delete(uri, null, null)
-                    } catch (_: Exception) {
-                        // Preserve the original write failure for the recovery dialog.
-                    }
+                failed(file, error)
+            }
+        }
+    }
+
+    // Called on the capture worker so a confirmed local save can finish after the player closes.
+    private fun writeLocal(file: File, destination: Uri? = null) {
+        val resolver = activity.applicationContext.contentResolver
+        var created: Uri? = null
+        try {
+            val uri = if (destination != null) {
+                destination
+            } else {
+                check(Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q)
+                val video = mimeType(file).startsWith("video/")
+                val collection = if (video) {
+                    MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+                } else {
+                    MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
                 }
-                onUi {
-                    dismissProgress()
-                    offerSave(file, error.localizedMessage ?: "Could not save the capture.")
+                val directory = if (video) Environment.DIRECTORY_MOVIES else Environment.DIRECTORY_PICTURES
+                val values = ContentValues().apply {
+                    put(MediaStore.MediaColumns.DISPLAY_NAME, file.name)
+                    put(MediaStore.MediaColumns.MIME_TYPE, mimeType(file))
+                    put(MediaStore.MediaColumns.RELATIVE_PATH, "$directory/mpv")
+                    put(MediaStore.MediaColumns.IS_PENDING, 1)
                 }
+                checkNotNull(resolver.insert(collection, values)) { "Cannot create a file in Local Storage." }
+                    .also { created = it }
+            }
+            resolver.openOutputStream(uri, "wt").use { output ->
+                checkNotNull(output) { "Cannot open the selected destination." }
+                file.inputStream().use { it.copyTo(output, 64 * 1024) }
+            }
+            if (created != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                resolver.update(uri, ContentValues().apply {
+                    put(MediaStore.MediaColumns.IS_PENDING, 0)
+                }, null, null)
+            }
+            file.delete()
+        } catch (error: Exception) {
+            created?.let { uri ->
+                try {
+                    resolver.delete(uri, null, null)
+                } catch (_: Exception) {
+                    // Preserve the original write failure for the recovery dialog.
+                }
+            }
+            throw error
+        }
+    }
+
+    private fun completed(message: Int) {
+        handler.post {
+            busy = false
+            toast(message)
+        }
+    }
+
+    private fun failed(file: File?, error: Exception) {
+        handler.post {
+            busy = false
+            val message = error.localizedMessage ?: activity.getString(R.string.capture_failed)
+            if (closed || activity.isFinishing || activity.isDestroyed) {
+                Toast.makeText(activity.applicationContext, message, Toast.LENGTH_LONG).show()
+            } else if (file != null) {
+                offerSave(file, message)
+            } else {
+                AlertDialog.Builder(activity).setTitle(R.string.capture_failed)
+                    .setMessage(message)
+                    .setPositiveButton(android.R.string.ok, null).show()
             }
         }
     }
@@ -439,46 +485,10 @@ internal class CaptureController(
             .setPositiveButton(R.string.capture_local) { _, _ -> saveLocally(file) }
             .setNegativeButton(R.string.capture_discard) { _, _ ->
                 file.delete()
-                finishProgress()
+                busy = false
             }
             .setCancelable(false)
             .show()
-    }
-
-    private fun showProgress(message: Int, cancel: (() -> Unit)? = null) {
-        busy = true
-        val builder = AlertDialog.Builder(activity)
-            .setMessage(message)
-            .setCancelable(false)
-        if (cancel != null) {
-            builder.setNegativeButton(android.R.string.cancel, null)
-        }
-        progress = builder.create().also { dialog ->
-            dialog.setOnShowListener {
-                if (cancel != null) {
-                    dialog.getButton(AlertDialog.BUTTON_NEGATIVE).setOnClickListener {
-                        dialog.getButton(AlertDialog.BUTTON_NEGATIVE).isEnabled = false
-                        dialog.setMessage(activity.getString(R.string.capture_cancelling))
-                        cancel()
-                    }
-                }
-            }
-            dialog.show()
-        }
-    }
-
-    private fun dismissProgress() {
-        progress?.dismiss()
-        progress = null
-        exporter = null
-        upload = null
-        busy = false
-    }
-
-    private fun finishProgress() {
-        dismissProgress()
-        restorePlayback?.invoke()
-        restorePlayback = null
     }
 
     private fun onUi(action: () -> Unit) {
@@ -490,7 +500,7 @@ internal class CaptureController(
     }
 
     private fun toast(message: Int) {
-        Toast.makeText(activity, message, Toast.LENGTH_LONG).show()
+        Toast.makeText(activity.applicationContext, message, Toast.LENGTH_LONG).show()
     }
 
     private fun timestamp(seconds: Double): String {

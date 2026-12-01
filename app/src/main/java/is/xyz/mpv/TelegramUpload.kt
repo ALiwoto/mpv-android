@@ -1,3 +1,4 @@
+// mpv-android-changes::file
 package `is`.xyz.mpv
 
 import org.json.JSONObject
@@ -8,14 +9,6 @@ import java.util.UUID
 import javax.net.ssl.HttpsURLConnection
 
 internal class TelegramUpload {
-    @Volatile private var connection: HttpsURLConnection? = null
-    @Volatile private var cancelled = false
-
-    fun cancel() {
-        cancelled = true
-        connection?.disconnect()
-    }
-
     fun send(file: File, settings: CaptureSettings, recording: Boolean) {
         val kind = when {
             recording && settings.sendAsGif -> "animation"
@@ -52,9 +45,7 @@ internal class TelegramUpload {
         }.toByteArray(Charsets.UTF_8)
         val suffix = "\r\n--$boundary--\r\n".toByteArray(Charsets.UTF_8)
         val request = URL("https://api.telegram.org/bot${settings.botToken}/$method").openConnection() as HttpsURLConnection
-        connection = request
         try {
-            check(!cancelled) { "Upload cancelled." }
             request.requestMethod = "POST"
             request.instanceFollowRedirects = false
             request.connectTimeout = 30_000
@@ -67,7 +58,6 @@ internal class TelegramUpload {
                 file.inputStream().use { input ->
                     val buffer = ByteArray(64 * 1024)
                     while (true) {
-                        check(!cancelled) { "Upload cancelled." }
                         val count = input.read(buffer)
                         if (count < 0) {
                             break
@@ -93,7 +83,6 @@ internal class TelegramUpload {
             throw IOException(error.message?.replace(settings.botToken, "[bot token]"))
         } finally {
             request.disconnect()
-            connection = null
         }
     }
 }

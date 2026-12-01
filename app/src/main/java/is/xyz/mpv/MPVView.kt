@@ -106,6 +106,9 @@ internal class MPVView(context: Context, attrs: AttributeSet) : BaseMPVView(cont
         MPVLib.setOptionString("tls-ca-file", "${this.context.filesDir.path}/cacert.pem")
         MPVLib.setOptionString("input-default-bindings", "yes")
         MPVLib.setOptionString("flatten-editions", "yes")
+        // mpv-android-changes::begin
+        MPVLib.setOptionString("keep-open", "yes")
+        // mpv-android-changes::end
         // Limit demuxer cache since the defaults are too high for mobile devices
         val cacheMegs = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) 64 else 32
         MPVLib.setOptionString("demuxer-max-bytes", "${cacheMegs * 1024 * 1024}")
@@ -119,6 +122,9 @@ internal class MPVView(context: Context, attrs: AttributeSet) : BaseMPVView(cont
     override fun postInitOptions() {
         // we need to call write-watch-later manually
         MPVLib.setOptionString("save-position-on-quit", "no")
+        // mpv-android-changes::begin
+        BrightnessGuard.install(context)
+        // mpv-android-changes::end
     }
 
     fun onPointerEvent(event: MotionEvent): Boolean {

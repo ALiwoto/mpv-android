@@ -1,3 +1,4 @@
+// mpv-android-changes::file
 package `is`.xyz.mpv
 
 import android.content.Context
@@ -46,14 +47,6 @@ internal data class ClipRequest(
 )
 
 internal class ClipExporter(private val context: Context) {
-    @Volatile private var process: java.lang.Process? = null
-    @Volatile private var cancelled = false
-
-    fun cancel() {
-        cancelled = true
-        process?.destroy()
-    }
-
     fun export(request: ClipRequest, settings: CaptureSettings, output: File) {
         val executable = File(context.applicationInfo.nativeLibraryDir, "libffmpeg.so")
         check(executable.canExecute()) { "The APK is missing its FFmpeg export executable. Rebuild the native dependencies." }
@@ -115,14 +108,9 @@ internal class ClipExporter(private val context: Context) {
                     command += listOf("-movflags", "+faststart")
                 }
                 command += output.path
-                check(!cancelled) { "Export cancelled." }
                 val builder = ProcessBuilder(command).redirectErrorStream(true)
                 builder.environment()["LD_LIBRARY_PATH"] = context.applicationInfo.nativeLibraryDir
                 val running = builder.start()
-                process = running
-                if (cancelled) {
-                    running.destroy()
-                }
                 // Drain stderr continuously without retaining a video's worth of logs in memory.
                 val diagnostics = StringBuilder()
                 try {
@@ -140,7 +128,6 @@ internal class ClipExporter(private val context: Context) {
                         }
                     }
                     val status = running.waitFor()
-                    check(!cancelled) { "Export cancelled." }
                     if (status != 0 || output.length() == 0L) {
                         val suggestion = if (encodeVideo) {
                             "\nTry Local Storage or Send as document with GIF turned off to save the original video without conversion."
@@ -151,7 +138,6 @@ internal class ClipExporter(private val context: Context) {
                     }
                 } finally {
                     running.destroy()
-                    process = null
                 }
             } finally {
                 audioInput?.close()

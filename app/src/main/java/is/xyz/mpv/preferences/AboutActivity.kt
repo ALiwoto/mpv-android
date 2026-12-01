@@ -24,6 +24,9 @@ class AboutActivity : AppCompatActivity(), MPVLib.LogObserver {
         val preferences = PreferenceManager.getDefaultSharedPreferences(this)
         if (preferences.getBoolean("material_you_theming", false))
             DynamicColors.applyToActivityIfAvailable(this)
+        // mpv-android-changes::begin
+        theme.applyStyle(R.style.BlackBackground, true)
+        // mpv-android-changes::end
         enableEdgeToEdge()
         binding = ActivityAboutBinding.inflate(layoutInflater)
         setContentView(binding.root)

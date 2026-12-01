@@ -25,7 +25,10 @@
     </style>
 
     <!-- theme for player UI -->
-    <style name="AppTheme" parent="Theme.AppCompat.Light">
+    <!-- mpv-android-changes::begin -->
+    <style name="AppTheme" parent="Theme.AppCompat">
+        <item name="android:colorBackground">#000000</item>
+        <item name="alertDialogTheme">@style/AppTheme.AlertDialog</item>
         <item name="windowNoTitle">true</item>
         <item name="windowActionBar">false</item>
         <item name="android:windowTranslucentNavigation">true</item>
@@ -34,11 +37,24 @@
         <item name="android:windowBackground">#000000</item>
     </style>
 
+    <style name="AppTheme.AlertDialog" parent="Theme.AppCompat.Dialog.Alert">
+        <item name="android:colorBackground">#000000</item>
+    </style>
+
     <!-- theme for preferences -->
-    <style name="AppTheme.Preference" parent="Theme.Material3.DayNight">
+    <style name="AppTheme.Preference" parent="Theme.Material3.Dark">
+        <item name="android:colorBackground">#000000</item>
+        <item name="colorSurface">#000000</item>
         <item name="toolbarStyle">@style/AppTheme.Toolbar.Style</item>
         <item name="alertDialogTheme">@style/AppTheme.Preference.AlertDialog</item>
     </style>
+
+    <!-- Reapply after optional Material You colors, preserving their accent colors. -->
+    <style name="BlackBackground" parent="">
+        <item name="android:colorBackground">#000000</item>
+        <item name="colorSurface">#000000</item>
+    </style>
+    <!-- mpv-android-changes::end -->
 
     <style name="AppTheme.Toolbar.Style" parent="Widget.Material3.Toolbar">
         <item name="android:background">?colorSurface</item>
@@ -48,6 +64,9 @@
         <item name="dialogCornerRadius">28dp</item>
         <item name="cornerFamily">rounded</item>
         <item name="android:colorBackground">?attr/colorSurface</item>
+        <!-- mpv-android-changes::begin -->
+        <item name="colorSurfaceContainerHigh">#000000</item>
+        <!-- mpv-android-changes::end -->
     </style>
 
 
